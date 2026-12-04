@@ -1,0 +1,23 @@
+.env
+.env.*
+!.env.example
+API/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# 历史会话数据（本地运行时自己生成，不提交）
+sessions.json
+sessions.json.tmp
+sessions*.json
+*.log
+.pytest_cache/
+test-output/
+*.tmp
+
+# 本地实验输出与上传副本，不属于源码仓库
+local_artifacts/
+GitHub上传版/
+GitHub上传版.zip
+
