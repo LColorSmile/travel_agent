@@ -12,6 +12,11 @@ def site_profile(place) -> dict:
                                           "出入口","服务中心","商店","便利店")):
         return {"kind":"facility","suitability":.12,"evidence":f"高德细分类：{specific}",
                 "independent":False}
+    # A small neighbourhood green space is a fallback, never a hard exclusion.
+    if ("公园" in specific or "绿地" in specific) and any(
+            mark in place.name for mark in ("口袋公园","小公园","社区公园","街头绿地","街旁绿地","街心花园")):
+        return {"kind":"local_green","suitability":.24,"independent":not place.parent_poi_id,
+                "evidence":"公园或绿地分类，名称提示为社区休憩点，旅游代表性待确认"}
     profiles=(
         ("history",.90,("名胜古迹","博物馆","遗址","寺庙","文物保护","历史建筑","古建筑")),
         ("nature",.88,("自然景观","森林公园","湿地公园","山岳","海滨","海滩","湖泊","瀑布")),
@@ -24,6 +29,8 @@ def site_profile(place) -> dict:
         if match:
             return {"kind":label,"suitability":score,"evidence":f"高德细分类：{specific}（{code or '编码未返回'}）",
                     "independent":True}
+    if specific=="公园广场" and place.name.endswith("公园") and not place.parent_poi_id:
+        return {"kind":"park","suitability":.62,"evidence":"公园广场类，名称含公园","independent":True}
     if specific.endswith("公园"):
         return {"kind":"park","suitability":.70,"evidence":f"高德细分类：{specific}","independent":True}
     if specific.endswith("广场") and specific!="公园广场":
@@ -37,4 +44,3 @@ def site_profile(place) -> dict:
                 "independent":False}
     return {"kind":"unclassified","suitability":.5,"evidence":
             f"高德细分类未能确认旅游代表性：{specific}","independent":True}
-

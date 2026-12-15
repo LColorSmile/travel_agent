@@ -328,6 +328,18 @@
         .input-row button:hover { background: #1d4ed8; }
         .input-row button:disabled { background: #b8c4e0; cursor: default; }
         @media (max-width: 850px) { .map-panel { display: none; } }
+        .budget-panel { flex:none; padding:9px 20px; border-top:1px solid #ececf0; background:#fafbfc; font-size:13px; color:#34445f; max-height:42vh; overflow:auto; }
+        .budget-panel summary,.message-extra summary { cursor:pointer; color:#2555ac; font-size:13px; }
+        .budget-panel summary small { color:#636d7c; margin-left:8px; }
+        .budget-panel p { margin:9px 0; font-size:12px; line-height:1.6; }
+        .budget-panel fieldset { border:none; display:grid; grid-template-columns:repeat(auto-fit,minmax(174px,1fr)); gap:10px 14px; }
+        .budget-panel label { display:flex; flex-direction:column; gap:5px; }
+        .budget-panel input,.budget-panel select { font:inherit; padding:6px 8px; border:1px solid #ccd6e6; border-radius:6px; color:#233552; background:white; width:100%; }
+        .budget-panel input:focus,.budget-panel select:focus { outline:2px solid #b5cfff; }
+        .message-extra { margin-top:10px; padding-top:8px; border-top:1px solid #dfe5ec; }
+        .message-extra[open] summary { margin-bottom:8px; }
+        .budget-panel + .input-row { padding-top:6px; border-top:0; }
+        #userInput { min-width:0; }
     </style>
 </head>
 <body>
@@ -363,6 +375,20 @@
                     </div>
                 </div>
             </div>
+            <details class="budget-panel" id="budgetPanel">
+                <summary>行程预算 <small id="budgetHint">可选 · 按整趟费用填写</small></summary>
+                <p>金额单位为元，按所有人合计。留空的费用待确认，表单金额优先于消息中的预算。</p>
+                <form id="budgetForm" onsubmit="return false">
+                    <fieldset id="budgetFields">
+                        <label>整趟总预算（元）<input type="number" name="total" min="0" step="0.01" placeholder="如 1200"></label>
+                        <label>下列费用的依据<select name="certainty"><option>估算</option><option>已知</option></select></label>
+                        <label>住宿合计<input type="number" name="lodging" min="0" step="0.01" placeholder="不住宿可留空"></label>
+                        <label>餐饮合计<input type="number" name="food" min="0" step="0.01" placeholder="所有人全部餐费"></label>
+                        <label>市内交通合计<input type="number" name="transport" min="0" step="0.01" placeholder="不含往返目的地"></label>
+                    </fieldset>
+                </form>
+                <p>发送成功后清空表单。调整已有行程时，只改总预算会沿用原费用。重新填写分项时，请填全要保留的费用。</p>
+            </details>
             <div class="input-row">
                 <input type="text" id="userInput" placeholder="问我：开元寺到关岳庙怎么走？">
                 <button id="sendBtn" onclick="sendMessage()">发送</button>
@@ -372,4 +398,3 @@
 </body>
 <script src="/static/js/app.js"></script>
 </html>
-

@@ -190,7 +190,7 @@ class PlanningTask:
                 fixed=needs.fixed_ids
                 from travel_tools import get_verified_places
                 from preference_tags import tag_evidence
-                from trip_needs import matches_named_landmark
+                from trip_needs import matches_named_landmark, order_verified
                 current={place.poi_id:place for place in get_verified_places()}
                 selected_places=[current.get(key) for key in ids]
                 if any(place is None for place in selected_places):
@@ -206,6 +206,8 @@ class PlanningTask:
                 elif any((tag_evidence(place,tag).match or 0)>=.6
                           for place in selected_places for tag in needs.excludes):
                     problem="方案包含用户明确排除的地点类别"
+                elif not order_verified(needs,selected_places,list(current.values())):
+                    problem="无法确认指定地标身份或先后顺序"
                 elif any(ids.index(a)>=ids.index(b) for a,b in zip(fixed,fixed[1:])):
                     problem="用户指定的访问顺序未遵守"
                 elif mode!=needs.mode:
@@ -354,4 +356,3 @@ def reserve_display_map(plan_id: str):
             return
         budget = entry[1]
     budget.reserve()
-

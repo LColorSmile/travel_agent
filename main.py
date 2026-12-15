@@ -41,7 +41,9 @@ from planning_output import render_reply, selected_routes, outputs
 from trip_needs import (normalize_needs, run_base_search, run_targeted_search,
                         resolve_fixed_order, matches_named_landmark)
 from trip_selection import select_day, plan_quality, _config_int as _combination_limit
-from trip_multiday import allocate_days, day_targets, day_requirements, revalidate_retained
+from trip_multiday import (allocate_days, day_requirements, revalidate_retained,
+                           build_daily_needs)
+from trip_revision import EDIT, inherit, revise, duration, revised_targets
 
 logger = logging.getLogger(__name__)
 
@@ -201,39 +203,29 @@ def _grounded_reply(model_reply, places, items, routes, requested, days=1):
 async def chat(req:ChatRequest):
     started_at=time.monotonic()
     supplied_fields=set(req.model_fields_set)
-    is_adjustment=bool(re.search(r"调整|重新|修改|重排|优化",req.message))
+    is_adjustment=bool(EDIT.search(req.message))
     prior_plan=None
     if is_adjustment and req.session_id:
         with _db_lock:
             existing=_db_load().get(req.session_id,{})
             prior_plan=next((m for m in reversed(existing.get("messages",[]))
-                             if m.get("role")=="bot" and m.get("plan_id")),None)
+                             if m.get("role")=="bot" and m.get("plan_id") and
+                             m.get("is_plan",bool(m.get("selected_days")))),None)
     previous_input=prior_plan.get("planning_input",{}) if prior_plan else {}
-    if previous_input and is_adjustment:
-        inherited={key:value for key,value in previous_input.items()
-                   if key not in req.model_fields_set and key in ChatRequest.model_fields}
-        req=req.model_copy(update=inherited)
-    new_hours=re.findall(r"(?:[01]\d|2[0-3]):[0-5]\d",req.message)
-    if previous_input and len(new_hours)>=2:
-        req=req.model_copy(update={key:value for key,value in
-            (("start_time",new_hours[0]),("end_time",new_hours[1]))
-            if key not in supplied_fields})
-    effective_message=(previous_input.get("message","")+"；"+req.message
-                       if previous_input and is_adjustment else req.message)
+    req=inherit(req,previous_input,supplied_fields)
+    effective_message=req.message
     # Explicit budget in ordinary text is supported; detailed prices require user supplied structured data.
     budget_match=re.search(r"(?:总预算|预算)(?:为|是|约|[:：])?\s*(\d+(?:\.\d+)?)\s*元?",req.message)
     budget_yuan=(float(budget_match.group(1)) if budget_match and
                  "budget_yuan" not in supplied_fields else req.budget_yuan)
-    days_match=re.search(r"(\d+)\s*(?:天|日游)",effective_message)
-    chinese_days=re.search(r"([一二两三四五六七])\s*(?:天|日游)",effective_message)
-    planning_days=(int(days_match.group(1)) if days_match else
-                   {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7
-                   }.get(chinese_days.group(1),req.days) if chinese_days else req.days) if req.days==1 else req.days
+    stated_days=duration(req.message)
+    planning_days=req.days if "days" in supplied_fields or stated_days is None else stated_days
     if not 1 <= planning_days <= 30:
         raise HTTPException(status_code=422,detail="游玩天数需在 1 至 30 天之间")
     date_match=re.search(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})日?",req.message)
-    stated_date=req.start_date or ("-".join(f"{int(v):02d}" if i else v for i,v in
-                                     enumerate(date_match.groups())) if date_match else None)
+    stated_date=req.start_date
+    if date_match and "start_date" not in supplied_fields:
+        stated_date="-".join(f"{int(v):02d}" if i else v for i,v in enumerate(date_match.groups()))
     try:
         start_date=date.fromisoformat(stated_date).isoformat() if stated_date else None
     except ValueError as exc:
@@ -243,12 +235,28 @@ async def chat(req:ChatRequest):
         destination_match=re.search(r"(?:去|到)([\u4e00-\u9fff]{2,5}?)(?:旅游|游玩|玩|景点|[一二两三四五六七\d]+天)",effective_message)
     if destination_match is None:
         destination_match=re.search(r"^([\u4e00-\u9fff]{2,5}?)(?:一日游|两日游|二日游|三日游|\d+日游|[一二两三四五六七\d]+天(?:旅游|游玩|行程))",effective_message.strip())
-    destination=req.destination or (destination_match.group(1) if destination_match else None) or (prior_plan.get("destination") if prior_plan else None)
-    planning_requested=bool(destination and re.search(
-        r"规划|行程|旅游|游玩|一日游|两日游|路线|安排|调整|修改|重排",req.message))
+    if destination_match is None:
+        destination_match=re.search(r"^([\u4e00-\u9fff]{2,5})[，,。；; ]+\s*先",req.message)
+    destination=req.destination
+    if destination_match and "destination" not in supplied_fields and not (previous_input and EDIT.match(destination_match[1])):
+        destination=destination_match.group(1)
+    planning_requested=bool(destination and (previous_input or re.search(
+        r"规划|行程|旅游|游玩|(?:[一二两三四五六七八九]|\d+)日游|路线|安排|调整|修改|重排|必去|必须去|一定要去|先.+(?:再|然后|接着)",req.message)))
+    if not destination and re.search(r"(?<!优)先.+(?:再|然后|接着)|(?<!不)必去|必须去|一定要去",req.message):
+        raise HTTPException(422,"请提供目的地城市，以便核验指定地点与访问顺序")
+    adjustment_day=None
+    daily_changes={}
     needs=None
     if planning_requested:
         try:
+            req,adjustment_day,daily_changes=revise(req,previous_input,supplied_fields,
+                                                      planning_days,destination)
+            if previous_input:
+                # Parse local changes separately. The saved text keeps landmark/date
+                # bindings without leaking the new day's mode or hours to other days.
+                effective_message=previous_input["message"]
+                if re.search(r"必去|必须去|一定要去|先.+(?:再|然后|接着)",req.message):
+                    effective_message+="；"+req.message
             needs=normalize_needs(effective_message,destination,interests=req.interest_tags,
                 excludes=req.excluded_tags,mode=req.transport_mode,intensity=req.intensity,
                 budget_yuan=budget_yuan,people=req.people,
@@ -256,18 +264,27 @@ async def chat(req:ChatRequest):
                    *(key for ids in req.day_must_visit_poi_ids.values() for key in ids)])),
                 fixed_ids=req.fixed_order_poi_ids,desired_stops=req.desired_stops,
                 start_time=req.start_time,end_time=req.end_time,stay_minutes=req.stay_minutes)
+            if previous_input or "interest_tags" in supplied_fields or "excluded_tags" in supplied_fields:
+                prefs=normalize_needs("",destination,interests=req.interest_tags,excludes=req.excluded_tags)
+                if "interest_tags" in supplied_fields or req.interest_tags or previous_input.get("resolved_interests"):
+                    needs=replace(needs,interests=prefs.interests,unknown_interests=prefs.unknown_interests)
+                if "excluded_tags" in supplied_fields or req.excluded_tags:
+                    needs=replace(needs,excludes=prefs.excludes)
+            if previous_input and planning_days==1:
+                from trip_revision import daily_override
+                needs=daily_override(needs,daily_changes.get(1,{}))
+                count=revised_targets(req,previous_input,supplied_fields,1,needs,adjustment_day)[0]
+                needs=replace(needs,desired_stops=max(1,count))
         except ValueError as exc:
             raise HTTPException(status_code=422,detail=str(exc)) from exc
     targets=None
+    per_day={1:needs} if needs else {}
     if needs and planning_days>1:
         try:
-            targets=day_targets(effective_message,planning_days,needs.desired_stops,req.day_desired_stops)
-            if previous_input and re.search(r"总共|总计|整趟|全程|每天|每日|第\s*[一二两三四五六七八九\d]+\s*天.*?(?:站|景点)",req.message):
-                targets=day_targets(req.message,planning_days,needs.desired_stops,
-                    req.day_desired_stops if "day_desired_stops" in supplied_fields else None)
-            day_requirements(needs,effective_message,planning_days,req.day_must_visit_poi_ids)
-            needs=replace(needs,desired_stops=max(1,max(targets)),
-                          trip_stops=sum(targets))
+            targets=revised_targets(req,previous_input,supplied_fields,planning_days,needs,adjustment_day)
+            requirements=day_requirements(needs,effective_message,planning_days,req.day_must_visit_poi_ids)
+            needs=replace(needs,desired_stops=max(1,max(targets)),trip_stops=sum(targets))
+            per_day=build_daily_needs(needs,requirements,targets,daily_changes)
         except ValueError as exc:
             raise HTTPException(status_code=422,detail=str(exc)) from exc
     try:
@@ -317,29 +334,17 @@ async def chat(req:ChatRequest):
                       replaces_plan_id=prior_plan.get("plan_id") if prior_plan else None)
     task.needs=needs
     task.phase_ms["need_parse"]=parse_ms
-    if previous_input and needs:
-        try:
-            previous_targets=day_targets(previous_input["message"],planning_days,
-                previous_input.get("desired_stops") or 2,
-                previous_input.get("day_desired_stops")) if planning_days>1 else [
-                    normalize_needs(previous_input["message"],destination,
-                        desired_stops=previous_input.get("desired_stops")).desired_stops]
-            task.previous_targets={day:count for day,count in enumerate(previous_targets,1)}
-        except (ValueError,KeyError):
-            task.previous_targets={}
-    if prior_plan and previous_input and needs is not None:
-        try:
-            old_needs=normalize_needs(previous_input["message"],destination,
-                interests=previous_input.get("interest_tags"),
-                excludes=previous_input.get("excluded_tags"),
-                mode=previous_input.get("transport_mode"),
-                start_time=previous_input.get("start_time"),
-                end_time=previous_input.get("end_time"),
-                stay_minutes=previous_input.get("stay_minutes"))
-            task.retained_time_changed=any(getattr(old_needs,key)!=getattr(needs,key)
-                for key in ("start_time","end_time","stay_minutes"))
-        except (ValueError,KeyError):
-            task.retained_time_changed=True
+    task.day_needs=per_day
+    task.previous_targets=dict(enumerate(previous_input.get("resolved_targets",[]),1))
+    if previous_input and not task.previous_targets:
+        from trip_multiday import day_targets
+        old_counts=day_targets(previous_input["message"],previous_input["days"],
+                               previous_input.get("desired_stops") or 2,
+                               {int(k):v for k,v in previous_input.get("day_desired_stops",{}).items()})
+        task.previous_targets=dict(enumerate(old_counts,1))
+    task.retained_time_changed=bool(previous_input and ({"start_time","end_time","stay_minutes"}
+                                  & supplied_fields or re.search(r"\d:\d\d",req.message)))
+    snapshots={}
     if prior_plan and prior_plan.get("verified_selected_places"):
         for snapshot in prior_plan["verified_selected_places"]:
             try:
@@ -350,27 +355,11 @@ async def chat(req:ChatRequest):
             number=old_day.get("day_id")
             if isinstance(number,int) and 1<=number<=planning_days and old_day.get("status")=="可行":
                 snapshot=dict(old_day,plan_id=task.plan_id,source_plan_id=prior_plan["plan_id"])
-                task.selected[number]=snapshot
-                task.revisions.append(snapshot)
-    adjustment_day=None
-    if prior_plan and planning_days>1:
-        match=(re.search(r"(?:调整|重排|修改|优化)\s*第\s*([一二两三四五六七\d]+)\s*天",req.message) or
-               re.search(r"第\s*([一二两三四五六七\d]+)\s*天[^。；;\n]{0,20}?(?:调整|重排|修改|优化)",req.message))
-        if match:
-            from trip_multiday import _number
-            adjustment_day=_number(match.group(1))
-            if not 1<=adjustment_day<=planning_days:
-                raise HTTPException(status_code=422,detail="调整日期超出已有行程")
-    task_token=start_task(task)
-    poi_token=start_poi_verification()
-    metrics_token=start_map_metrics()
-    must_visit_token=set_must_visit_context(req.must_visit_poi_ids,req.message)
-    destination_token=set_destination_context(destination)
+                snapshots[number]=snapshot
     available_for_tickets=(budget_yuan-budget_result.known_total-budget_result.estimated_total
                            if budget_result else None)
     explicit_ticket=any(e.category=="门票" for e in req.expenses)
     selection_prices={} if explicit_ticket else dict(req.ticket_prices_yuan)
-    budget_token=set_budget_context(available_for_tickets,req.people,selection_prices) if budget_yuan is not None else None
     task.ticket_prices=selection_prices
     if explicit_ticket and req.ticket_prices_yuan:
         task.notices.append("已填写整趟门票费用，逐景点报价未再次累计；请确认两者覆盖范围是否相同。")
@@ -382,26 +371,43 @@ async def chat(req:ChatRequest):
                     "known":budget_result.known_total,"estimated_reserve":budget_result.estimated_total,
                     "ticket_available_expected":available_for_tickets,"unknown":budget_result.unknown,
                     "not_applicable":budget_result.not_applicable,"nights_assumed":req.nights is None})
+    # No historical row becomes displayable until it has passed this turn's
+    # constraints. Run this before any fallible network or model operation.
+    if snapshots and needs:
+        snapshot_needs={d:resolve_fixed_order(n,effective_message,task.retained_places)
+                        for d,n in per_day.items()}
+        revalidate_retained(task,snapshot_needs,selection_prices,available_for_tickets,snapshots)
+    task_token=start_task(task)
+    poi_token=start_poi_verification()
+    metrics_token=start_map_metrics()
+    must_visit_token=set_must_visit_context(req.must_visit_poi_ids,req.message)
+    destination_token=set_destination_context(destination)
+    budget_token=set_budget_context(available_for_tickets,req.people,selection_prices) if budget_yuan is not None else None
     try:
         if needs is not None:
             phase_started=time.monotonic()
             task.quality_fn=lambda entry: plan_quality(
-                entry,task.needs,{p.poi_id:p for p in get_verified_places()},task.ticket_prices)
-            task.notices.extend(await asyncio.to_thread(run_base_search,needs,_search_poi,
+                entry,task.day_needs.get(entry.get("day_id"),task.needs),
+                {p.poi_id:p for p in get_verified_places()},task.ticket_prices)
+            search_needs=replace(needs,interests=tuple(dict.fromkeys(
+                tag for daily in per_day.values() for tag in daily.interests)))
+            task.notices.extend(await asyncio.to_thread(run_base_search,search_needs,_search_poi,
                                                   lookup_poi_id,get_verified_places,task))
             task.phase_ms["candidate_search"]=(time.monotonic()-phase_started)*1000
             phase_started=time.monotonic()
             needs=resolve_fixed_order(needs,effective_message,get_verified_places())
             task.needs=needs
-            if planning_days==1 and task.selected:
+            if planning_days==1:
                 task.day_needs[1]=needs
-                revalidate_retained(task,{1:needs},selection_prices,available_for_tickets)
-            if get_verified_places() and planning_days>1:
+                if task.selected:
+                    revalidate_retained(task,{1:needs},selection_prices,available_for_tickets)
+            if planning_days>1:
                 requirements=day_requirements(needs,effective_message,planning_days,
                                                req.day_must_visit_poi_ids)
                 await asyncio.to_thread(allocate_days,needs,effective_message,planning_days,
                     get_verified_places(),task,selection_prices,available_for_tickets,
-                    targets,requirements,{adjustment_day} if adjustment_day else None)
+                    targets,requirements,{adjustment_day} if adjustment_day else None,
+                    daily_changes)
             elif get_verified_places():
                 decision=await asyncio.to_thread(select_day,needs,get_verified_places(),task,
                                      selection_prices,available_for_tickets,req.message)
@@ -426,7 +432,13 @@ async def chat(req:ChatRequest):
                            for day in range(1,planning_days+1))) if needs else False
         impossible_by_dwell=bool(needs and any(row.get("stage")=="minimum_dwell"
                            for row in task.diagnostics["termination"]))
-        if (completed or (planning_days>1 and needs is not None) or
+        # The model cannot establish missing landmark identity once deterministic
+        # search is exhausted. Avoid unsupported substitutions and wasted calls.
+        unresolved_landmark=bool(needs and needs.required_names and
+            task.search_calls>=task.max_search_calls and any(
+                not any(matches_named_landmark(p,name,needs.destination) for p in get_verified_places())
+                for name in needs.required_names))
+        if (completed or unresolved_landmark or (planning_days>1 and needs is not None) or
                 (impossible_by_dwell and selected_now)) and not (
                             needs.wants_food or needs.wants_hotel or needs.unknown_interests or
                               "天气" in req.message):
@@ -453,34 +465,19 @@ async def chat(req:ChatRequest):
                     task.failures[1]=decision.reason
         poi_photos=get_poi_photo_results()
         verified_places=get_verified_places()
-        if prior_plan:
-            seen={p.poi_id for p in verified_places}
-            retained_ids={stop.get("poi_id") for day in task.selected.values()
-                          if day.get("source_plan_id") for stop in day.get("stops",[])}
-            for snapshot in prior_plan.get("verified_selected_places",[]):
-                try:
-                    prior_place=VerifiedPlace.model_validate(snapshot)
-                except ValueError:
-                    continue
-                if prior_place.poi_id in retained_ids and prior_place.poi_id not in seen:
-                    verified_places.append(prior_place)
         map_metrics=get_map_metrics()
     except (CallLimitReached, MaxTurnsExceeded) as exc:
         task.notices.append(str(exc))
         result=SimpleNamespace(final_output="",new_items=[],raw_responses=[])
         poi_photos=get_poi_photo_results()
         verified_places=get_verified_places()
-        if prior_plan:
-            verified_places.extend(VerifiedPlace.model_validate(snapshot) for snapshot in
-                prior_plan.get("verified_selected_places",[]) if snapshot.get("poi_id") in
-                {stop.get("poi_id") for day in task.selected.values() for stop in day.get("stops",[])})
         map_metrics=get_map_metrics()
     except Exception as exc:
         # Avoid logging request headers or URLs, which may contain API keys.
         status = getattr(exc, "status_code", None)
         logger.error("Chat upstream failed: type=%s status=%s", type(exc).__name__, status)
         if task.planning_requested:
-            task.notices.append("模型补充规划不可用；已保留已核验行程，缺少有效地点或路段的日期标记为未完成。")
+            task.notices.append("本轮规划服务异常，仅保留符合当前要求的已核验行程。")
             result=SimpleNamespace(final_output="",new_items=[],raw_responses=[])
             poi_photos=get_poi_photo_results()
             verified_places=get_verified_places()
@@ -521,13 +518,24 @@ async def chat(req:ChatRequest):
     output_started=time.monotonic()
     day_outcomes=[task.selected[day] for day in sorted(task.selected)]
     if prior_plan:
+        # Even an unexpected upstream exception must preserve identity/evidence
+        # for unaffected days and count each retained ticket exactly once.
+        by_id={p.poi_id:p for p in verified_places}
+        for row in day_outcomes:
+            if row.get("source_plan_id"):
+                for p in task.retained_places:
+                    if p.poi_id in row.get("scheduled_poi_ids",[]):
+                        by_id.setdefault(p.poi_id,p)
+        verified_places=list(by_id.values())
         earlier_ids={row.get("poi_id") for row in prior_plan.get("verified_selected_places",[])}
         current_ids={row.get("poi_id") for row in poi_photos}
         kept_ids={stop.get("poi_id") for day in day_outcomes for stop in day.get("stops",[])}
         verified_places=[place for place in verified_places if
                          place.poi_id not in earlier_ids or place.poi_id in current_ids or
                          place.poi_id in kept_ids]
-    routes=selected_routes(result.new_items,task,planning_days)
+    # Standalone navigation output cannot substitute for an unverified itinerary.
+    routes=[] if planning_requested and not day_outcomes else selected_routes(
+        result.new_items,task,planning_days)
     reply=render_reply(verified_places,result.new_items,routes,req.message,planning_days,task)
     for day in day_outcomes:
         for warning in day.get("quality",{}).get("experience_warnings",[]):
@@ -593,7 +601,7 @@ async def chat(req:ChatRequest):
         (dict(p, planning_status="已安排" if p.get("poi_id") in selected_ids else "已查询候选")
          for p in poi_photos if p.get("poi_id") in selected_ids or
          (not day_outcomes and p["name"] in reply)),
-        key=lambda p: reply.index(p["name"]),
+        key=lambda p: reply.find(p["name"]),
     )
     if prior_plan:
         photo_ids={p.get("poi_id") for p in places}
@@ -605,6 +613,7 @@ async def chat(req:ChatRequest):
     if routes:
         logger.info("Verified route segments=%d",len(routes))
 
+    goals_for_history=targets or ([needs.desired_stops] if needs else [])
     #再把智能体的回答存进同一个会话
     with _db_lock:
         db =_db_load()
@@ -615,10 +624,15 @@ async def chat(req:ChatRequest):
                  "verified_selected_places":[p.model_dump() for p in verified_places
                      if p.poi_id in selected_ids],
                  "budget":budget_result.model_dump() if budget_result else None,
-                 "destination":destination,"requested_days":planning_days,
+                 "is_plan":planning_requested,"destination":destination,"requested_days":planning_days,
                  "planning_input":dict(req.model_dump(exclude={"session_id","user_id","message"}),
                                        message=effective_message,budget_yuan=budget_yuan,days=planning_days,
-                                       start_date=start_date,destination=destination),"time":time.time()}
+                                       start_date=start_date,destination=destination,
+                                       daily_changes=daily_changes,
+                                       resolved_targets=goals_for_history,
+                                       resolved_interests=bool(needs),
+                                       interest_tags=list(needs.interests+needs.unknown_interests) if needs else [],
+                                       excluded_tags=list(needs.excludes) if needs else []),"time":time.time()}
             )
             db[sid]["updated_at"]=time.time()
             _db_save(db)
@@ -688,7 +702,7 @@ async def chat(req:ChatRequest):
     metrics["diagnostics"]=task.diagnostic_snapshot()
     logger.info("Planning metrics=%s verified_places=%d routes=%d",metrics,len(verified_places),len(routes))
     publish_task(task)
-    return {"reply":reply,"user_id":req.user_id,"routes":routes,"places":places,"session_id":sid,
+    return {"is_plan":planning_requested,"reply":reply,"user_id":req.user_id,"routes":routes,"places":places,"session_id":sid,
             "plan_id":task.plan_id,"replaces_plan_id":task.replaces_plan_id,"days":day_outcomes,
             "budget":budget_result.model_dump() if budget_result else None,"metrics":metrics}
 
@@ -842,4 +856,3 @@ app.mount("/static",StaticFiles(directory=os.path.join(BASE_DIR,"static")),name=
 if __name__=="__main__":
     import uvicorn
     uvicorn.run("main:app",host="0.0.0.0",port=8500,reload=True)
-

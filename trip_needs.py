@@ -27,6 +27,66 @@ class TripNeeds:
     wants_hotel: bool = False
     wants_hike: bool = False
     required_names: tuple[str, ...] = ()
+    ordered_names: tuple[str, ...] = ()
+
+
+def landmark_requests(message):
+    """Use the same names for discovery, binding and hard order checks."""
+    required, ordered = [], []
+    # Support both 先去甲地，再去乙地 and 先甲地再乙地. A count is not a POI.
+    separator = r"[，,、。；;！!？?\s]"
+    for match in re.finditer(r"(?<!不)(?:必去|必须去|一定要去)\s*[:：]?\s*([^，,。；;！!？?\s]*)",message):
+        if not match[1]:
+            # Also accept a postposed requirement, e.g. "古城遗址必去".
+            before = re.split(separator,message[:match.start()])[-1]
+            if not re.fullmatch(r"[\w·（）()\-]{2,32}",before):
+                raise ValueError("请补充必去地点名称")
+            required.append(before)
+        else:
+            required.extend(name for name in match[1].split("、") if name)
+    for sentence in re.split(r"[。；;！!？?\n]", message):
+        start = re.search(r"(?<!优)先(?!生|后)", sentence)
+        if not start:
+            continue
+        rest = sentence[start.end():]
+        parts = re.split(r"(?:然后|接着|再|最后)(?!安排|找|加|选择|推荐|规划)", rest)
+        if len(parts) == 1 and not rest.startswith(("去","到","游览","参观")):
+            continue
+        chain = []
+        for part in parts:
+            part = re.sub(r"^\s*(?:去|到|游览|参观|逛)?\s*", "", part)
+            name = re.split(separator, part)[0]
+            if name.startswith(("安排","查询","规划","推荐","考虑","看看","吃饭","休息")):
+                if len(parts) == 1:
+                    continue
+                raise ValueError("请明确要按顺序游览的地点，例如先开元寺，再西街")
+            if not re.fullmatch(r"[\w·（）()\-]{2,32}", name):
+                raise ValueError("请补全指定地点及先后顺序，例如先开元寺，再西街")
+            chain.append(name)
+        required.extend(chain)
+        if len(chain) > 1:
+            if ordered and ordered != chain:
+                raise ValueError("检测到多组访问顺序，请分别指定或确认一组顺序")
+            if len(set(chain)) != len(chain) or len(chain)>6:
+                raise ValueError("请指定 2 至 6 个不同的顺序地点")
+            ordered = chain
+    return tuple(dict.fromkeys(required)), tuple(ordered)
+
+
+def order_verified(needs, selected, candidates):
+    """Also guard later tool results when initial search could not bind all IDs."""
+    if not needs.ordered_names:
+        return True
+    if needs.fixed_ids:
+        ids = [p.poi_id for p in selected]
+        return (all(key in ids for key in needs.fixed_ids) and
+                all(ids.index(a) < ids.index(b) for a,b in zip(needs.fixed_ids,needs.fixed_ids[1:])))
+    matches = [choose_landmark(candidates, name, needs.destination)[0]
+               for name in needs.ordered_names]
+    if any(p is None for p in matches):
+        return False
+    keys = [p.poi_id for p in matches]
+    return len(set(keys)) == len(keys) and [p.poi_id for p in selected if p.poi_id in keys] == keys
 
 
 def matches_named_landmark(place, name: str, destination: str) -> bool:
@@ -105,9 +165,7 @@ def normalize_needs(message: str, destination: str, *,
     stay=stay_minutes if stay_minutes is not None else {"easy":120,"normal":90,"busy":75}[intensity]
     if not 60 <= stay <= 480:
         raise ValueError("预计停留时间需在 60 至 480 分钟之间")
-    names=[]
-    for match in re.finditer(r"(?:必去|一定要去|必须去|先去|再去|然后去)\s*([\u4e00-\u9fff]{2,12}?)(?=[，。,；;\s]|$)",message):
-        names.append(match.group(1))
+    names,ordered_names=landmark_requests(message)
     requested_ids=tuple(dict.fromkeys(x.strip() for x in (required_ids or []) if x.strip()))
     ordered_ids=tuple(dict.fromkeys(x.strip() for x in (fixed_ids or []) if x.strip()))
     extra=re.search(r"再\s*(?:安排|找|加|选择)\s*([一二两三四五六1-6])\s*(?:站|个景点|处景点|个地方)",message)
@@ -126,7 +184,7 @@ def normalize_needs(message: str, destination: str, *,
                      wants_food="美食" in tags or bool(re.search(r"吃什么|餐厅|餐馆|小吃",message)),
                      wants_hotel=bool(re.search(r"住宿|酒店|宾馆|住哪里",message)),
                       wants_hike=bool(re.search(r"徒步|远足|登山|长距离步行",message)),
-                     required_names=tuple(dict.fromkeys(names)))
+                     required_names=names,ordered_names=ordered_names)
 
 
 def base_search_strategy(needs: TripNeeds) -> tuple[tuple[str,str],...]:
@@ -161,11 +219,23 @@ def needs_more_candidates(needs: TripNeeds, places: list, searches_done: int) ->
         return True
     if searches_done < 2 and not needs.required_names:
         return True
+    if needs.trip_stops and needs.desired_stops==2 and needs.mode=="walking" and not needs.wants_hike:
+        # Proximity is evidence for deeper discovery only, never route validation.
+        from trip_selection import approx_minutes
+        from preference_tags import same_site
+        close={p.poi_id for p in attractions if any(q.poi_id!=p.poi_id and
+               not same_site(q,p) and not same_site(p,q) and
+               approx_minutes(p,q,"walking")<=35 for q in attractions)}
+        if len(close)<whole_target:
+            return True
     if needs.interests:
         return not all(sum((tag_evidence(p,tag).match or 0)>=.6 for p in attractions)
                        >=whole_target for tag in needs.interests)
+    if sum(site_profile(p)["kind"] in ("history","nature","district","park")
+           for p in attractions) < whole_target:
+        return True
     return len({site_profile(p)["kind"] for p in attractions if
-                site_profile(p)["kind"] not in ("square","unclassified")}) < 2
+                site_profile(p)["kind"] not in ("square","unclassified","local_green")}) < 2
 
 
 def run_base_search(needs: TripNeeds, search_fn, detail_fn, verified_fn,
@@ -231,10 +301,15 @@ def run_base_search(needs: TripNeeds, search_fn, detail_fn, verified_fn,
         if searches_done>=task.max_search_calls:
             task.record("termination",{"code":"SEARCH_LIMIT_REACHED"})
             break
-    if needs_more_candidates(needs,verified_fn(),searches_done):
+    for _ in range(2 if needs.trip_stops else 1):
+        if not needs_more_candidates(needs,verified_fn(),searches_done):
+            break
+        before=task.search_calls
         notices.extend(run_targeted_search(needs,search_fn,verified_fn,task,
                                             page_size=page_size,page_limit=page_limit,
                                             candidate_limit=candidate_limit))
+        if task.search_calls==before or task.search_calls>=task.max_search_calls:
+            break
     task.record("termination",{"code":"COVERAGE_MET" if not needs_more_candidates(
         needs,verified_fn(),searches_done) else "INSUFFICIENT_CANDIDATES"})
     return notices
@@ -257,7 +332,7 @@ def run_targeted_search(needs: TripNeeds, search_fn, verified_fn, task, *,
         return []
     kinds={site_profile(p)["kind"] for p in verified_fn() if p.category=="景点"}
     if "历史文化" in needs.interests:
-        options=("历史文化街区","古建筑","博物馆")
+        options=("历史文化街区","寺庙","古建筑","博物馆")
     elif "自然风光" in needs.interests:
         options=("森林公园","海滨","自然风景")
     else:
@@ -292,23 +367,14 @@ def run_targeted_search(needs: TripNeeds, search_fn, verified_fn, task, *,
 
 def resolve_fixed_order(needs: TripNeeds, message: str, places: list) -> TripNeeds:
     """Extract only names that are both in the user's ordering sentence and verified."""
-    if needs.fixed_ids or not ("先" in message and "再" in message):
+    if needs.fixed_ids or not needs.ordered_names:
         return needs
     from dataclasses import replace
-    ordered_names=re.findall(r"(?:先去|再去|然后去)\s*([\u4e00-\u9fff]{2,12}?)(?=[，。,；;\s]|$)",message)
-    mentioned=[]
-    for name in ordered_names:
+    ids=[]
+    for name in needs.ordered_names:
         chosen,_=choose_landmark(places,name,needs.destination,message)
-        if chosen:
-            mentioned.append(chosen)
-    independent=[]
-    for p in mentioned:
-        if any(p.name in other.name and other.name in message for other in independent):
-            continue
-        independent.append(p)
-    if len(independent)<2:
-        return needs
-    ids=tuple(p.poi_id for p in independent[:6])
-    return replace(needs,fixed_ids=ids,required_ids=tuple(dict.fromkeys(
+        if not chosen or chosen.poi_id in ids:
+            return needs
+        ids.append(chosen.poi_id)
+    return replace(needs,fixed_ids=tuple(ids),required_ids=tuple(dict.fromkeys(
         (*needs.required_ids,*ids))))
-

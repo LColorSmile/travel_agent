@@ -18,11 +18,61 @@ let pendingChatRequest =null
 const welcomeTpl =chatBox.querySelector('.welcome')
 const mapEmptyHtml =mapBody.innerHTML
 
+const budgetForm =document.getElementById('budgetForm')
+const budgetPanel =document.getElementById('budgetPanel')
+const budgetFields =document.getElementById('budgetFields')
+const budgetHint =document.getElementById('budgetHint')
+const expenseLabels ={lodging:'住宿',food:'餐饮',transport:'交通'}
+
+function budgetPayload(values){
+    const result ={}
+    const entries =[]
+    for(const [name,category] of Object.entries(expenseLabels)){
+        if(!values[name]) continue
+        entries.push({category,label:category+'合计',unit:'整趟',unit_price:Number(values[name]),
+            certainty:values.certainty,source:'用户'})
+    }
+    if(entries.length) result.expenses=entries
+    if(values.total) result.budget_yuan=Number(values.total)
+    return result
+}
+
+function resetBudget(){
+    if(!budgetForm) return
+    budgetForm.reset()
+    budgetForm.elements.total.setCustomValidity('')
+    budgetFields.disabled=false
+    budgetPanel.open=false
+    budgetHint.textContent='可选 · 按整趟费用填写'
+}
+if(budgetForm) budgetForm.addEventListener('input',()=>{
+    budgetForm.elements.total.setCustomValidity('')
+    const amount=budgetForm.elements.total.value
+    budgetHint.textContent=amount ? '本次总预算 '+amount+' 元' : '可选 · 按整趟费用填写'
+})
+
 async function sendMessage()
 {
     if(pendingChatRequest && pendingChatRequest.view===chatViewId) return
     const text =userInput.value.trim()
     if(!text) return
+    let budget={}
+    if(budgetForm){
+        budgetForm.elements.total.setCustomValidity('')
+        if(!budgetForm.checkValidity()){
+            budgetPanel.open=true
+            budgetForm.reportValidity()
+            return
+        }
+        budget=budgetPayload(Object.fromEntries(new FormData(budgetForm)))
+        if(budget.expenses && budget.budget_yuan==null && !/预算(?:为|是|约|[:：])?\s*\d/.test(text)){
+            budgetPanel.open=true
+            budgetForm.elements.total.setCustomValidity('请填写整趟总预算，或在消息中写明预算金额。')
+            budgetForm.elements.total.reportValidity()
+            return
+        }
+        budgetFields.disabled=true
+    }
     //第一条消息发出去后，把欢迎语和快捷问题收起来
     const welcome =chatBox.querySelector('.welcome')
     if(welcome) welcome.remove()
@@ -41,18 +91,24 @@ async function sendMessage()
         const res =await fetch(API_URL,{
             method:'POST',
             headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({message:text,user_id:'web_user',session_id:currentId})
+            body:JSON.stringify({message:text,user_id:'web_user',session_id:currentId,...budget})
         })
         const data =await res.json()
         if(!res.ok) throw new Error(data.detail || 'HTTP '+res.status)
         if(viewAtSend!==chatViewId || sessionAtSend!==currentId) return
         //后端返回的是 {reply: "..."}，内容通常是 Markdown，所以要渲染一下
         loading.remove()
+        resetBudget()
         addMessage(data.reply || JSON.stringify(data),'bot')
         addPlaceGallery(data.places || [])
         //后端单独捞出来的路线数据，画成卡片，并渲染到左边的地图上
-        currentPlanId =data.plan_id || ''
+        // Every planning response supersedes the map, even a failed/one-stop plan.
+        // Ordinary weather/food follow-ups leave the last route and its owner intact.
+        if(data.is_plan || data.replaces_plan_id || (data.is_plan == null && Array.isArray(data.days))){
+            resetMap()
+        }
         if(data.routes && data.routes.length){
+            currentPlanId =data.plan_id || ''
             currentRoutes =data.routes
             addRoutes(data.routes)
             renderMap(data.routes)
@@ -70,6 +126,7 @@ async function sendMessage()
     }finally{
         if(pendingChatRequest===requestToken){
             pendingChatRequest =null
+            if(budgetFields) budgetFields.disabled=false
             sendBtn.disabled=false
             userInput.focus()
         }
@@ -138,7 +195,7 @@ function cancelMapLoad(){
     }
 }
 
-function renderMap(routes,colorOffset=0){
+function renderMap(routes,colorOffset=0,planId=currentPlanId){
     const usable =routes.filter(function(r){ return r.polyline })
     if(!usable.length){
         cancelMapLoad()
@@ -175,7 +232,7 @@ function renderMap(routes,colorOffset=0){
         +'&width=520&height=760'
         +'&polylines='+encodeURIComponent(polylines)
         +'&color_offset='+colorOffset
-        +'&plan_id='+encodeURIComponent(currentPlanId)
+        +'&plan_id='+encodeURIComponent(planId)
     loadMap(url)
 }
 
@@ -234,12 +291,12 @@ function retryMap(){
 
 //点路线卡片时，单独把这一段的线画出来
 //routes 由卡片自己带过来，这样翻历史会话时点旧卡片也不会画错
-function focusRoute(idx,routes){
+function focusRoute(idx,routes,planId=currentPlanId){
     const list =(routes && routes.length) ? routes : currentRoutes
     if(!list.length) return
     const picked =list[idx]
     if(!picked || !picked.polyline) return
-    renderMap([picked],idx)
+    renderMap([picked],idx,planId)
     mapHint.textContent ='· 只看第 '+(idx+1)+' 段'
     mapLegend.style.display ='none'
 }
@@ -256,12 +313,39 @@ function resetMap(){
 }
 
 //把一条消息塞进 #chatBox，who 决定它显示在左边还是右边
+function renderBotText(text){
+    // Collapse only POI metadata. Never hide unresolved constraints or budget warnings.
+    const main=[], extra=[]
+    const itinerary=/^### 第 \d+ 天/m.test(text)
+    let candidates=false
+    for(const line of text.split('\n')){
+        if(itinerary && line.startsWith('### 已查询候选地点')){
+            candidates=true
+            continue
+        }
+        if(line.startsWith('#')) candidates=false
+        const marker=line.indexOf('POI ID：')
+        if(marker<0 || !line.startsWith('- ')){
+            main.push(line)
+            continue
+        }
+        const open=line.lastIndexOf('（',marker)
+        if(open<0){ main.push(line); continue }
+        if(!candidates) main.push(line.slice(0,open))
+        extra.push(line)
+    }
+    const summary=mdToHtml(main.join('\n'))
+    if(!extra.length) return summary
+    return summary+'<details class="message-extra"><summary>查看地点编号、评分与备选信息</summary>'+
+        mdToHtml(extra.join('\n'))+'</details>'
+}
+
 function addMessage(text,who){
     const div =document.createElement('div')
     div.className ='message '+who
     //用户消息当纯文本显示；智能体回答是 Markdown，转成 HTML 再显示
     if(who==='bot'){
-        div.innerHTML =mdToHtml(text)
+        div.innerHTML =renderBotText(text)
     }else{
         div.textContent =text
     }
@@ -280,14 +364,14 @@ function addTime(sec){
 }
 
 //路线卡片。用 DOM API 逐个拼装（不用 innerHTML 拼字符串），避免内容里的特殊字符出问题
-function addRoutes(routes){
+function addRoutes(routes,planId=currentPlanId){
     routes.forEach(function(r,idx){
         const card =document.createElement('div')
         card.className ='route-card'
         card.style.cursor ='pointer'
         card.title ='点击只看这一段'
         //点卡片就让地图只显示这一段
-        card.onclick =function(){ focusRoute(idx,routes) }
+        card.onclick =function(){ focusRoute(idx,routes,planId) }
 
         const head =document.createElement('div')
         head.className ='route-head'
@@ -319,6 +403,11 @@ function addRoutes(routes){
         card.appendChild(meta)
 
         if(r.steps){
+            const directions=document.createElement('details')
+            const title=document.createElement('summary')
+            title.textContent='详细导航'
+            directions.appendChild(title)
+            directions.onclick=event=>event.stopPropagation()
             const ol =document.createElement('ol')
             ol.className ='route-steps'
             r.steps.split('\n').filter(function(s){return s.trim()}).forEach(function(s){
@@ -326,7 +415,8 @@ function addRoutes(routes){
                 li.textContent =s
                 ol.appendChild(li)
             })
-            card.appendChild(ol)
+            directions.appendChild(ol)
+            card.appendChild(directions)
         }
 
         chatBox.appendChild(card)
@@ -590,6 +680,7 @@ function renderSessionList(list){
 }
 
 async function newChat(){
+    resetBudget()
     const requestedView =++chatViewId
     pendingChatRequest =null
     sendBtn.disabled=false
@@ -611,6 +702,7 @@ async function newChat(){
 }
 
 async function openSession(id){
+    resetBudget()
     const requestedView =++chatViewId
     pendingChatRequest =null
     sendBtn.disabled=false
@@ -646,8 +738,11 @@ function renderMessages(msgs){
         }else{
             addMessage(m.content,'bot')
             addPlaceGallery(m.places || [])
+            if(m.is_plan || m.replaces_plan_id || (m.selected_days && m.selected_days.length)){
+                lastRoutes =null
+            }
             if(m.routes && m.routes.length){
-                addRoutes(m.routes)
+                addRoutes(m.routes,m.plan_id || '')
                 lastRoutes =m.routes
                 currentPlanId =m.plan_id || ''
             }
@@ -667,7 +762,11 @@ async function delSession(id){
     await fetch('/sessions/'+encodeURIComponent(id),{method:'DELETE'})
     //删掉的正好是当前会话时，回到空状态
     if(currentId===id){
+        chatViewId++
+        pendingChatRequest =null
+        sendBtn.disabled=false
         currentId =''
+        resetBudget()
         showWelcome()
         resetMap()
     }
@@ -691,4 +790,3 @@ userInput.addEventListener('keydown',function(e){
 
 //页面一打开就把历史会话拉回来
 loadSessions(true)
-

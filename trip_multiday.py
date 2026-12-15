@@ -6,7 +6,7 @@ import re
 from planning_core import group_trip_places, rank_places
 from place_quality import site_profile
 from preference_tags import same_site, tag_evidence
-from trip_needs import matches_named_landmark
+from trip_needs import matches_named_landmark, order_verified
 from trip_selection import select_day, approx_minutes, _config_int
 from planning_task import route_matches_stops
 
@@ -49,7 +49,7 @@ def day_requirements(needs, message: str, days: int,
     assigned = {day: [] for day in range(1, days+1)}
     for name in needs.required_names:
         day = 1
-        for match in re.finditer(r"第\s*([一二两三四五六七八九\d]+)\s*天[^。；;\n]{0,30}", message):
+        for match in re.finditer(r"第\s*([一二两三四五六七八九\d]+)\s*天(?:(?!第\s*[一二两三四五六七八九\d]+\s*天)[^。；;\n]){0,64}", message):
             if name in match.group(0):
                 day = _number(match.group(1))
                 break
@@ -62,20 +62,25 @@ def day_requirements(needs, message: str, days: int,
             raise ValueError("必去景点的指定日期无效")
         ids[day].extend(values)
     specified = set().union(*map(set,ids.values())) if ids else set()
-    ids[1].extend(key for key in needs.required_ids if key not in specified)
-    ids[1].extend(key for key in needs.fixed_ids if key not in specified)
+    order_days={day for day,names in assigned.items() if set(names)&set(needs.ordered_names)}
+    if len(order_days)>1:
+        raise ValueError("同一组顺序地点请安排在同一天")
+    order_day=next(iter(order_days),1)
+    ids[1].extend(key for key in needs.required_ids if key not in specified and key not in needs.fixed_ids)
+    ids[order_day].extend(key for key in needs.fixed_ids if key not in specified)
     return {day: (tuple(dict.fromkeys(assigned[day])),tuple(dict.fromkeys(ids[day])))
             for day in assigned}
 
 
-def revalidate_retained(task, per_day, prices, ticket_available):
+def revalidate_retained(task, per_day, prices, ticket_available, snapshots=None):
     """Reject prior revisions that conflict with new hard constraints."""
     # A previous verified version is only reusable when it still satisfies
     # every current hard constraint. Model prose and old quality cannot waive it.
     retained={p.poi_id:p for p in getattr(task,"retained_places",[])}
     committed=0.0
-    for day in sorted(task.selected):
-        entry=task.selected[day]
+    rows=task.selected if snapshots is None else snapshots
+    for day in sorted(rows):
+        entry=rows[day]
         day_need=per_day[day]
         ids=entry.get("scheduled_poi_ids",[])
         places=[retained.get(key) for key in ids]
@@ -83,6 +88,12 @@ def revalidate_retained(task, per_day, prices, ticket_available):
         expected_date=(date.fromisoformat(task.start_date)+timedelta(days=day-1)).isoformat() if task.start_date else None
         cost=sum(prices.get(key,0)*day_need.people for key in ids)
         reason=("地点缺少上一已核验版本的身份记录" if not ids or any(p is None for p in places) else
+                "旧方案的地点与路线身份不一致" if ids!=[s.get("poi_id") for s in entry.get("stops",[])] else
+                "目的地已改变" if any(p.city.removesuffix("市")!=day_need.destination.removesuffix("市") for p in places) else
+                "指定日期不安排景点" if day_need.desired_stops==0 else
+                "旧方案不符合指定地点顺序" if not order_verified(day_need,places,list(retained.values())) else
+                "旧方案停留时长与当前要求不符" if entry.get("constraints") and any(
+                    stop.get("stay_minutes")!=day_need.stay_minutes for stop in entry.get("stops",[])) else
                 "旧路线的路段与景点访问顺序不一致" if not route_matches_stops(entry) else
                 "用户调整了该日景点数量，旧路线需重新组合" if task.previous_targets and
                     task.previous_targets.get(day)!=day_need.desired_stops else
@@ -90,7 +101,7 @@ def revalidate_retained(task, per_day, prices, ticket_available):
                     entry.get("travel_date")!=expected_date else
                 "调整后的时间窗口或固定顺序与旧路线不符" if (
                     (bool(entry.get("constraints")) and tuple(entry["constraints"])!=
-                     (day_need.start_time,day_need.end_time,bool(fixed),10)) or
+                     (day_need.start_time,day_need.end_time,bool(fixed or day_need.ordered_names),10)) or
                     (not entry.get("constraints") and (fixed or
                      getattr(task,"retained_time_changed",False))) or
                     any(stop.get("arrival","")<day_need.start_time or
@@ -106,11 +117,14 @@ def revalidate_retained(task, per_day, prices, ticket_available):
                 "调整后整趟门票余额不足" if ticket_available is not None and
                     committed+cost>ticket_available else None)
         if reason:
-            del task.selected[day]
+            task.selected.pop(day,None)
             task.failures[day]=reason
             task.record("multiday",{"day_id":day,"stage":"RETAINED_CONSTRAINT_CONFLICT",
                                     "reason":reason})
         else:
+            if snapshots is not None:
+                task.selected[day]=entry
+                task.revisions.append(entry)
             committed+=cost
             from trip_selection import plan_quality
             # A retained route is valid independently of its old recommendation
@@ -120,12 +134,11 @@ def revalidate_retained(task, per_day, prices, ticket_available):
                 known_prices=prices,stay_minutes={p.poi_id:day_need.stay_minutes for p in places},
                 exclude_tags=list(day_need.excludes))]
             entry["quality"]=plan_quality(entry,day_need,retained,prices)
-def allocate_days(needs, message, days, candidates, task, prices, ticket_available,
-                  targets=None, required_by_day=None, only_days: set[int] | None = None):
-    """Run verified routes under a single whole-trip map/combination/ticket budget."""
-    targets = targets or day_targets(message, days, needs.desired_stops)
-    requirements = required_by_day or day_requirements(needs, message, days)
-    by_id = {p.poi_id:p for p in candidates if p.category == "景点"}
+
+
+def build_daily_needs(needs,requirements,targets,daily_changes=None):
+    from trip_revision import daily_override
+    days=len(targets)
     fixed_day = next((day for day, (_, ids) in requirements.items()
                       if set(needs.fixed_ids) & set(ids)), 1)
     if any(set(needs.fixed_ids) & set(ids) and day != fixed_day
@@ -136,12 +149,33 @@ def allocate_days(needs, message, days, candidates, task, prices, ticket_availab
         names, required_ids = requirements[day]
         fixed = needs.fixed_ids if day == fixed_day else ()
         per_day[day] = replace(needs, required_names=names, required_ids=required_ids,
-                               fixed_ids=fixed, desired_stops=max(1, targets[day-1]))
+                               fixed_ids=fixed, desired_stops=targets[day-1],
+                               ordered_names=needs.ordered_names if set(names)&set(needs.ordered_names) else ())
+        per_day[day]=daily_override(per_day[day],(daily_changes or {}).get(day,{}))
+    return per_day
+
+
+
+def allocate_days(needs, message, days, candidates, task, prices, ticket_available,
+                  targets=None, required_by_day=None, only_days: set[int] | None = None, daily_changes=None):
+    """Run verified routes under a single whole-trip map/combination/ticket budget."""
+    targets = targets or day_targets(message, days, needs.desired_stops)
+    requirements = required_by_day or day_requirements(needs, message, days)
+    by_id = {p.poi_id:p for p in candidates if p.category == "景点"}
+    per_day=build_daily_needs(needs,requirements,targets,daily_changes)
     task.day_needs = per_day
     revalidate_retained(task,per_day,prices,ticket_available)
+    if not by_id:
+        for day in per_day:
+            if day not in task.selected:
+                task.failures.setdefault(day,"本轮未查到可核验的景点，请稍后重试")
+        return
     task.record("multiday", {"targets":targets,"groups":{},"days":days})
     ranked = rank_places(by_id.values(),list(needs.interests)+list(needs.unknown_interests),
                          exclude_tags=list(needs.excludes))
+    if not needs.interests:
+        ranked.sort(key=lambda row: (site_profile(by_id[row.poi_id])["kind"]=="local_green",
+                    -row.total-.22*site_profile(by_id[row.poi_id])["suitability"],row.poi_id))
     # Keep enough options for substitutions and all explicitly requested IDs.
     chosen = []
     for score in ranked:
@@ -192,6 +226,24 @@ def allocate_days(needs, message, days, candidates, task, prices, ticket_availab
             return 0
         return sum(min(approx_minutes(by_id[key],by_id[other],needs.mode)
                        for other in ids if other!=key) for key in ids)/2
+    # Farthest-first grouping sometimes anchors a whole day on a remote outlier.
+    # Release surplus isolated POIs back to the fallback pool, never mandatory ones.
+    deferred=set()
+    if all(n.mode=="walking" and not n.wants_hike for n in per_day.values()):
+        available={k for group in buckets.values() for k in group}
+        spare=max(0,len(available)-sum(targets))
+        if spare:
+            isolated=sorted(((min((approx_minutes(by_id[k],by_id[q],"walking")
+                                   for q in available if q!=k),default=0),k)
+                             for k in available if k not in locked),reverse=True)
+            for minutes,key in isolated[:spare]:
+                if minutes<=50:
+                    break
+                for group in buckets.values():
+                    if key in group:
+                        group.remove(key)
+                deferred.add(key)
+                task.record("multiday",{"stage":"ISOLATED_ALTERNATIVE","poi_id":key})
     # Geographic clusters can be uneven; transfer optional members from a
     # surplus day before any route call, preserving every explicit assignment.
     for day in buckets:
@@ -260,15 +312,28 @@ def allocate_days(needs, message, days, candidates, task, prices, ticket_availab
         task.day_map_ceiling=task.map_calls+max(1,(task.max_map_calls-task.map_calls)//remaining_days)
         daily=[by_id[key] for key in buckets[day] if key in by_id and key not in selected_ids]
         daily += [by_id[key] for key in by_id if key not in selected_ids and
-                  key not in buckets[day] and key not in {p.poi_id for p in daily} and
+                  key not in deferred and key not in locked and key not in buckets[day] and
                   not any(key in buckets[future] for future in range(day+1,days+1))]
+        # Let a weak cluster borrow an optional spare, while protecting each
+        # later day's target and all locked places. No new request budget.
+        if not day_need.interests and not any(site_profile(p)["kind"] in
+                ("history","nature","district") for p in daily):
+            for other in range(day+1,days+1):
+                free=[k for k in buckets[other] if k not in selected_ids]
+                if len(free)<=targets[other-1]:
+                    continue
+                alternatives=[by_id[k] for k in free if k not in locked and
+                              site_profile(by_id[k])["kind"] in ("history","nature","district")]
+                if alternatives:
+                    daily.append(min(alternatives,key=lambda p:min(
+                        (approx_minutes(p,q,day_need.mode) for q in daily),default=0)))
         mandatory=[key for key in (*day_need.required_ids,*day_need.fixed_ids) if key in by_id]
         if mandatory:
             # A far provisional companion is not a reason to ignore a nearby
             # independent POI in another tentative group. It remains subject
             # to budget, hard requirements and the real directed route check.
             nearby=sorted((p for key,p in by_id.items() if key not in selected_ids and
-                key not in {v.poi_id for v in daily} and key not in locked and
+                key not in {v.poi_id for v in daily} and key not in locked and key not in deferred and
                 site_profile(p)["independent"] and not any(
                     same_site(p,by_id[anchor]) or same_site(by_id[anchor],p)
                     for anchor in mandatory)),
@@ -278,6 +343,8 @@ def allocate_days(needs, message, days, candidates, task, prices, ticket_availab
                 daily.extend(nearby)
                 task.record("multiday",{"day_id":day,"stage":"NEARBY_ALTERNATIVES",
                                          "poi_ids":[p.poi_id for p in nearby]})
+        if deferred and sum(site_profile(p)["independent"] for p in daily)<targets[day-1]:
+            daily.extend(by_id[k] for k in sorted(deferred-selected_ids))
         try:
             decision=select_day(day_need,daily,task,prices,day_available,message,day_id=day)
             if not decision.chosen or decision.chosen.get("completion_status")!="完成":
@@ -303,7 +370,8 @@ def allocate_days(needs, message, days, candidates, task, prices, ticket_availab
             continue
         taken=[stop.get("poi_id") for other,row in task.selected.items() if other!=day
                for stop in row.get("stops",[])]
-        candidates_for_day=[p for p in candidates if p.poi_id not in set(taken)-task.repeat_ids]
+        unavailable=(set(taken) | (locked-set(buckets[day])))-task.repeat_ids
+        candidates_for_day=[p for p in candidates if p.poi_id not in unavailable]
         spent=sum(prices.get(key,0)*needs.people for key in taken)
         task.day_route_ceiling=route_limit
         task.day_map_ceiling=task.max_map_calls
@@ -324,4 +392,3 @@ def allocate_days(needs, message, days, candidates, task, prices, ticket_availab
         task.record("multiday",{"day_id":day,"stage":"REDISTRIBUTED_CHECKS",
                                  "checks_spent":task.route_checks-before})
     return task.selected
-

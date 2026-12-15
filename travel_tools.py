@@ -613,6 +613,8 @@ class DayRouteResult(BaseModel):
     stops: list[ScheduledStop]
     routes: list[RouteInfo]
     removed: list[str]
+    budget_removed: list[str] = []
+    time_removed: list[str] = []
     notices: list[str]
     total_minutes: int
     score_details: list[PlaceScore] = []
@@ -768,11 +770,11 @@ def _plan_day_route(city: str, stops: list[DayStop], start_time: str = "09:00",
         if unresolved:
             notices.append("部分门票价格未知，预算符合情况待确认；不能把未知费用计为零。")
         if not stops:
-            return DayRouteResult(status="费用待确认", stops=[], routes=[], removed=budget_removed,
+            return DayRouteResult(status="费用待确认", stops=[], routes=[], removed=budget_removed, budget_removed=budget_removed,
                                   notices=notices + ["已知价格的可选地点超出预算，无法形成已核实预算的行程。"], total_minutes=0)
         mandatory_cost = sum(prices.get(s.poi_id, 0) * people for s in stops if s.required and s.poi_id in prices)
         if mandatory_cost > total:
-            return DayRouteResult(status="超预算", stops=[], routes=[], removed=budget_removed,
+            return DayRouteResult(status="超预算", stops=[], routes=[], removed=budget_removed, budget_removed=budget_removed,
                                   notices=notices + ["必去地点的已知门票费用超过预算，请提高预算或调整要求。"], total_minutes=0)
     route_cache: dict[tuple[str, str], RouteInfo] = {}
     extra_calls = 0
@@ -853,7 +855,10 @@ def _plan_day_route(city: str, stops: list[DayStop], start_time: str = "09:00",
         return order, routes, minutes
 
     order = stops[:]
-    removed: list[str] = budget_removed[:]
+    time_removed: list[str] = []
+    def removals():
+        return dict(removed=budget_removed+time_removed, budget_removed=budget_removed,
+                    time_removed=time_removed)
     try:
         routes, minutes = check(order)
         original_routes, original_minutes = routes[:], minutes
@@ -866,24 +871,26 @@ def _plan_day_route(city: str, stops: list[DayStop], start_time: str = "09:00",
                                            score_by_id[order[i].poi_id].completeness
                                            if order[i].poi_id in score_by_id else 0, -i), default=None)
             if optional is None:
-                return DayRouteResult(status="无法排下", stops=[], routes=[], removed=removed,
+                return DayRouteResult(status="无法排下", stops=[], routes=[], **removals(),
                                       notices=notices + ["必去地点的停留与实际交通耗时超过可用时段，请延长时间或调整要求。"],
                                       total_minutes=minutes)
-            removed.append(order.pop(optional).name)
+            time_removed.append(order.pop(optional).name)
             if not order:
-                return DayRouteResult(status="无法排下", stops=[], routes=[], removed=removed,
+                return DayRouteResult(status="无法排下", stops=[], routes=[], **removals(),
                                       notices=notices + ["可用时段不足以安排任何地点。"], total_minutes=0)
             routes, minutes = check(order)
-        if removed:
+        if time_removed:
             order, routes, minutes = choose_better(order, routes, minutes)
     except Exception as exc:
-        return DayRouteResult(status="待确认", stops=[], routes=[], removed=removed,
+        return DayRouteResult(status="待确认", stops=[], routes=[], **removals(),
                               notices=notices + [f"路段查询失败，无法核验整天行程：{exc}"], total_minutes=0)
 
+    removed=budget_removed+time_removed
     if removed:
         notices = [note for note in notices if "预计节省" not in note]
         notices.append("景点组合已调整；调整前后的交通耗时差异不能视作同一景点集合的排序收益。")
-        notices.append("时间不够，已移除可选地点：" + "、".join(removed) + "；必去地点未移除。")
+    if time_removed:
+        notices.append("时间不够，已移除可选地点：" + "、".join(time_removed) + "；必去地点未移除。")
     schedule = []
     current = begin
     for index, stop in enumerate(order):
@@ -894,7 +901,7 @@ def _plan_day_route(city: str, stops: list[DayStop], start_time: str = "09:00",
                                       stay_minutes=stop.stay_minutes, poi_id=stop.poi_id,
                                       required=stop.required))
         current += stop.stay_minutes
-    return DayRouteResult(status="可行", stops=schedule, routes=routes, removed=removed,
+    return DayRouteResult(status="可行", stops=schedule, routes=routes, **removals(),
                           notices=notices, total_minutes=minutes,
                            score_details=[score_by_id[stop.poi_id] for stop in order
                                           if stop.poi_id in score_by_id],
@@ -943,4 +950,3 @@ def PlanDayRoute(city: str, stops: list[DayStop], start_time: str = "09:00",
         result = result.model_copy(update={key: entry[key] for key in
                     ("plan_id", "day_id", "revision", "travel_date", "scheduled_poi_ids") if key in entry})
     return result
-

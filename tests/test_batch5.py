@@ -173,7 +173,7 @@ class FifthBatchFollowups(unittest.TestCase):
         self.assertEqual(after["metrics"]["diagnostics"]["final"]["requested_stops"],2)
 
     def test_new_short_time_window_cannot_keep_old_route(self):
-        before,after=self._followup("调整第2天，10:00到12:00")
+        before,after=self._followup("调整行程，每天10:00到12:00")
         self.assertFalse(any(day.get("source_plan_id")==before["plan_id"]
                              for day in after["days"]))
         self.assertTrue(all(day.get("completion_status")!="完成" for day in after["days"]))
@@ -199,4 +199,3 @@ class FifthBatchFollowups(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
-

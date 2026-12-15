@@ -75,6 +75,11 @@ def plan_quality(day: dict, needs: TripNeeds,
     experience_factor=.80+.20*suitability
     if not needs.interests and len(selected)>1 and len(set(kinds))==1 and kinds[0] in ("square","unclassified"):
         experience_factor*=.88
+    if not needs.interests:
+        if len(kinds)>1 and all(k in ("park","local_green") for k in kinds):
+            experience_factor*=.85
+        if "local_green" in kinds:
+            experience_factor*=.85
     max_segment=max(segments,default=0)
     window=(int(needs.end_time[:2])*60+int(needs.end_time[3:])-
             int(needs.start_time[:2])*60-int(needs.start_time[3:]))
@@ -89,6 +94,8 @@ def plan_quality(day: dict, needs: TripNeeds,
         share_limit=.30
     share_limit=max(.01,min(1.,share_limit)) if math.isfinite(share_limit) else .30
     warnings=[]
+    if "local_green" in kinds and not needs.interests:
+        warnings.append("本日包含社区休憩点，作为备选安排，旅游代表性待确认")
     if needs.mode=="walking" and not needs.wants_hike and max_segment>=90:
         warnings.append(f"严重交通负担：最长步行路段约 {max_segment:.0f} 分钟；建议换更近的可选景点，或先征求同意再更改交通方式")
     if needs.mode=="walking" and not needs.wants_hike and max_segment>limit:
@@ -175,7 +182,7 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
         if key not in scores and key not in required:
             task.record("rejected",{"poi_id":key,"code":"EXCLUDED_BY_USER"})
     pool={key:p for key,p in by_id.items() if key in required or (
-          key in scores and site_profile(p)["kind"] not in ("facility","internal"))}
+          key in scores and site_profile(p)["independent"])}
     for key in by_id.keys()-pool.keys():
         if key in scores:
             task.record("rejected",{"poi_id":key,"code":"NOT_INDEPENDENT_STOP"})
@@ -275,27 +282,36 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
         if result.status!="可行" or {s.poi_id for s in result.stops}!={key for key in ids}:
             notes=" ".join(result.notices)
             code=("MAP_LIMIT_REACHED" if "地图调用已达" in notes or "规划地图 API 调用已达" in notes else
-                  "KNOWN_BUDGET_EXCEEDED" if "预算" in notes and result.removed else
-                  "TIME_WINDOW_EXCEEDED" if result.status in ("无法排下","可行") else
-                  "KNOWN_BUDGET_EXCEEDED" if result.status=="超预算" else "ROUTE_UNAVAILABLE")
-            task.record("combinations",{"ids":list(ids),"status":result.status,"code":code,
+                  "ROUTE_UNAVAILABLE" if result.status=="待确认" else
+                  "TIME_WINDOW_EXCEEDED" if result.time_removed or result.status=="无法排下" else
+                  "KNOWN_BUDGET_EXCEEDED" if result.budget_removed or result.status=="超预算" else
+                  "TIME_WINDOW_EXCEEDED" if result.status=="可行" else "ROUTE_UNAVAILABLE")
+            task.record("combinations",{"ids":list(ids),"day_id":day_id,"status":result.status,"code":code,
+                                        "time_removed":result.time_removed,
+                                        "budget_removed":result.budget_removed,
                                         "notices":result.notices[-1:]})
             if code!="MAP_LIMIT_REACHED":
                 task.combination_results[signature]=False
             return None
         entry=result.model_dump()
         entry["quality"]=plan_quality(entry,needs,pool,known_ticket_prices)
-        task.record("combinations",{"ids":list(ids),"status":"可行","code":"VERIFIED",
+        task.record("combinations",{"ids":list(ids),"day_id":day_id,"status":"可行","code":"VERIFIED",
                    "traffic_seconds":entry["quality"]["traffic_seconds"],
                    "quality":entry["quality"]["total"]})
         registered=task.register(entry,day_id,[s.poi_id for s in result.stops],
                                   needs.mode,(needs.start_time,needs.end_time,bool(needs.fixed_ids),10))
         task.combination_results[signature]=registered.get("status")=="可行"
         return registered if registered.get("status")=="可行" else None
-    best=evaluate(order)
-    if best is None and required:
+    # For multi-day pairs, validate a complete pair before spending a check on
+    # its single-stop fallback. Saved checks are shared with incomplete days.
+    direct_pair=(task.requested_days>1 and search_target==2 and len(order)==1
+                 and len(pool)>1 and (max_checks>=2 or day_id in task.selected)
+                 and (available_for_tickets is None or
+                      known_ticket_prices.get(order[0],0)*needs.people<=available_for_tickets))
+    best=None if direct_pair else evaluate(order)
+    if not direct_pair and best is None and required:
         return SelectionResult(None,attempts,tried,"必去地点受时间、预算或地图路线约束，无法形成可核验方案")
-    if best is None:
+    if not direct_pair and best is None:
         # The first anchor can fail; try another verified place while capacity remains.
         for alternate in sorted(pool.values(),key=lambda p:(-priority(p.poi_id),p.poi_id))[:max_candidates]:
             if alternate.poi_id in order:
@@ -304,7 +320,7 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
             best=evaluate(order)
             if best:
                 break
-    if best is None:
+    if not direct_pair and best is None:
         return SelectionResult(None,attempts,tried,"候选景点没有通过本次时间及地图路线核验")
     while len(order)<search_target and attempts<max_checks:
         score_started=time.monotonic()
@@ -329,9 +345,11 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
                 cost=sum(known_ticket_prices[k]*needs.people for k in [*order,place.poi_id]
                          if k in known_ticket_prices)
                 if cost>available_for_tickets:
-                    task.record("rejected",{"poi_id":place.poi_id,"code":
-                         "KNOWN_BUDGET_EXCEEDED" if task.ticket_known_available is not None and
-                         cost>task.ticket_known_available else "EXPECTED_BUDGET_EXCEEDED"})
+                    code=("KNOWN_BUDGET_EXCEEDED" if task.ticket_known_available is not None and
+                          cost>task.ticket_known_available else "EXPECTED_BUDGET_EXCEEDED")
+                    task.record("rejected",{"poi_id":place.poi_id,"code":code})
+                    task.record("combinations",{"day_id":day_id,"ids":[*order,place.poi_id],
+                                "stage":"ticket_check","code":code})
                     continue
             positions=[len(order)] if needs.fixed_ids else range(len(order)+1)
             for pos in positions:
@@ -352,6 +370,9 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
                 theme=dominant_theme(place)
                 repeated=sum(dominant_theme(pool[key])==theme for key in order) if theme else 0
                 penalty=(.05*repeated if not needs.interests else 0)
+                if not needs.interests and profile["kind"] in ("local_green","park") and any(
+                        site_profile(pool[k])["kind"] in ("local_green","park") for k in order):
+                    penalty+=.14
                 options.append((-candidate_priority+approximate/200+penalty,
                                 approximate,tuple(proposed)))
         if not options:
@@ -369,19 +390,28 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
                 (repeated if new_id in used else distinct).append(option)
                 used.add(new_id)
             ordered_options=distinct+repeated
+        reserve_single=int(direct_pair and day_id not in task.selected)
         for _,_,proposed in ordered_options[:max_candidates]:
-            if attempts>=max_checks:
+            if attempts>=max_checks-reserve_single:
                 break
-            value=evaluate(list(proposed))
+            # A two-stop order has only one reverse direction. Compare it
+            # inside the same route check, subject to the existing map cap.
+            compare_pair=(direct_pair and not needs.fixed_ids and
+                          min(task.max_map_calls,task.day_map_ceiling or 10**9)-task.map_calls>=2)
+            value=evaluate(list(proposed),optimize=compare_pair)
             if value and (found is None or value["quality"]["total"]>found["quality"]["total"]):
                 found=value
+                if direct_pair and not value["quality"].get("experience_warnings"):
+                    break
         if not found:
             break
         best=found
         order=[stop["poi_id"] for stop in found["stops"]]
+    if direct_pair and best is None and day_id not in task.selected:
+        best=evaluate(order)
     future_unplanned=(task.requested_days>1 and any(
         later not in task.selected for later in range(day_id+1,task.requested_days+1)))
-    if len(order)>=2 and attempts<max_checks and not future_unplanned and not needs.fixed_ids and (
+    if not direct_pair and len(order)>=2 and attempts<max_checks and not future_unplanned and not needs.fixed_ids and (
             min(task.max_map_calls,task.day_map_ceiling or 10**9)-task.map_calls)>=3:
         evaluate(order,optimize=True)
     chosen=task.selected.get(day_id)
@@ -397,5 +427,13 @@ def select_day(needs: TripNeeds, candidates: list[VerifiedPlace], task,
              f"当前时间窗只有 {window} 分钟" if search_target<target else
              f"仅完成 {count}/{target} 站：已尝试的候选受路线/时间/已知预算约束，"
              "或组合与地图调用额度已用尽；逐次原因见 diagnostics.combinations"))
+    if count<target and search_target>=target:
+        errors={row.get("code") for row in task.diagnostics["combinations"]
+                if row.get("day_id")==day_id}
+        if "ROUTE_UNAVAILABLE" in errors:
+            reason=f"仅完成 {count}/{target} 站，部分路段未能从地图服务核验，请稍后重试或更换地点。"
+        elif "TIME_WINDOW_EXCEEDED" in errors:
+            reason=f"仅完成 {count}/{target} 站，已核验路程、停留和换乘时间超出当天时间窗。"
+        elif errors & {"KNOWN_BUDGET_EXCEEDED","EXPECTED_BUDGET_EXCEEDED"}:
+            reason=f"仅完成 {count}/{target} 站，部分候选的已知门票超过可用余额。"
     return SelectionResult(chosen,attempts,tried,reason)
-

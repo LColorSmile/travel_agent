@@ -11,7 +11,7 @@ from planning_core import Expense
 
 FILES=("main.py","trip_multiday.py","trip_selection.py","planning_task.py",
        "planning_output.py","planning_core.py","travel_tools.py","trip_needs.py",
-       "AgentFirst.py","preference_tags.py","place_quality.py","static/js/app.js")
+       "trip_revision.py","AgentFirst.py","preference_tags.py","place_quality.py","static/js/app.js")
 FINGERPRINT=hashlib.sha256(b"".join(open(f,"rb").read() for f in FILES)).hexdigest()
 CONFIG={key:os.getenv(key,default) for key,default in {
     "PLANNING_MAX_MAP_CALLS":"30","PLANNING_MAX_MODEL_CALLS":"12",
@@ -54,6 +54,8 @@ def request(label, initial=None):
                                 destination="厦门",days=2,interest_tags=["自然风光"])
     if label=="adjust_day_two" and initial:
         return main.ChatRequest(message="调整第2天路线，保留第1天",session_id=initial["session_id"])
+    if label=="short_landmark":
+        return main.ChatRequest(message="泉州一日游，先开元寺，再西街，安排两站")
     if label=="fixed_landmark":
         return main.ChatRequest(message="泉州一日游，先去泉州大开元寺，再去西街，09:00—18:00",
                                 destination="泉州",days=1,desired_stops=2)
@@ -116,4 +118,3 @@ async def run(labels=None):
 
 if __name__=="__main__":
     asyncio.run(run(sys.argv[1:]))
-
